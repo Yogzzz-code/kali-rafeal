@@ -1,0 +1,13 @@
+[package]
+name = "rafeal"
+version = "0.4.0"
+edition = "2021"
+description = "Rafeal Proto v4 — fast, minimalist terminal AI coding & system assistant with streaming, memory, pipe mode, and self-update"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rustyline = { version = "14", features = ["with-file-history"] }
+colored = "2"
