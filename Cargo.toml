@@ -1,8 +1,8 @@
 [package]
 name = "rafeal"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
-description = "Rafeal Proto v4 — fast, minimalist terminal AI coding & system assistant with streaming, memory, pipe mode, and self-update"
+description = "Rafeal Proto v5 — minimalist terminal AI coding & system assistant with offline local LLM (Ollama / llama.cpp) + Gemini support"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

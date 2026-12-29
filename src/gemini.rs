@@ -40,6 +40,16 @@ impl Part {
         }
     }
 
+    pub fn function_call(id: Option<String>, name: String, args: Value) -> Self {
+        Self {
+            text: None,
+            function_call: Some(FunctionCall { id, name, args }),
+            function_response: None,
+            thought: None,
+            thought_signature: None,
+        }
+    }
+
     pub fn function_response(id: Option<String>, name: String, response: Value) -> Self {
         Self {
             text: None,
@@ -86,6 +96,13 @@ pub struct StreamResult {
     pub content: Content,
     pub usage: Option<UsageMetadata>,
     pub streamed_text: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -153,55 +170,32 @@ pub struct GeminiClient {
 }
 
 impl GeminiClient {
-    pub fn new(
-        api_key: String,
-        project_instructions: Option<&str>,
-        custom_prompt: Option<&str>,
-        repo_dir: Option<&Path>,
-    ) -> Result<Self, String> {
+    pub fn new(api_key: String, system_prompt: &str) -> Result<Self, String> {
         let http = Client::builder()
             .timeout(Duration::from_secs(180))
             .build()
             .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
 
-        let mut base_prompt = String::from(
-            "You are Rafeal (Proto v4), a fast, minimalist terminal AI coding and system assistant \
-             with persistent chat memory and self-update capability. Be concise, direct, and accurate. \
-             Prefer `edit_file` over `write_file` when modifying existing files, and prefer `search_text` \
-             / `find_files` over shell grep/find when exploring repositories. Use `fetch_url` when reading \
-             web docs or raw GitHub files. When the user references earlier chats, use `list_past_chats` \
-             and `read_past_chat`. When the user asks you to update or modify yourself, inspect your own \
-             source code, apply targeted edits with `edit_file`, then call `self_update` to rebuild (or \
-             pull from GitHub and rebuild) and tell the user to run `/restart` to switch to the new binary. \
-             If a user declines a tool action, respect their decision and ask how they want to proceed.",
-        );
-
-        if let Some(repo) = repo_dir {
-            base_prompt.push_str(&format!(
-                "\n\nYour own Rust source repository is located at: {}",
-                repo.display()
-            ));
-        }
-
-        if let Some(custom) = custom_prompt {
-            base_prompt.push_str("\n\nUser config instructions:\n");
-            base_prompt.push_str(custom);
-        }
-
-        if let Some(extra) = project_instructions {
-            base_prompt.push_str("\n\nProject instructions from RAFEAL.md:\n");
-            base_prompt.push_str(extra);
-        }
-
         let system_instruction = Content {
             role: None,
-            parts: vec![Part::text(base_prompt)],
+            parts: vec![Part::text(system_prompt)],
         };
+
+        let declarations = all_tool_specs()
+            .into_iter()
+            .map(|spec| FunctionDeclaration {
+                name: spec.name,
+                description: spec.description,
+                parameters: spec.parameters,
+            })
+            .collect();
 
         Ok(Self {
             http,
             api_key,
-            tools: tool_declarations(),
+            tools: vec![Tool {
+                function_declarations: declarations,
+            }],
             system_instruction,
         })
     }
@@ -368,6 +362,268 @@ impl GeminiClient {
     }
 }
 
+pub fn build_system_prompt(
+    project_instructions: Option<&str>,
+    custom_prompt: Option<&str>,
+    repo_dir: Option<&Path>,
+) -> String {
+    let mut base = String::from(
+        "You are Rafeal (Proto v5), a fast, minimalist terminal AI coding and system assistant \
+         with persistent chat memory, offline local LLM support, and self-update capability. \
+         Be concise, direct, and accurate. Prefer `edit_file` over `write_file` when modifying \
+         existing files, and prefer `search_text` / `find_files` over shell grep/find when exploring \
+         repositories. Use `fetch_url` when reading web docs or raw GitHub files. When the user \
+         references earlier chats, use `list_past_chats` and `read_past_chat`. When the user asks \
+         you to update or modify yourself, inspect your own source code, apply targeted edits with \
+         `edit_file`, then call `self_update` to rebuild (or pull from GitHub and rebuild) and tell \
+         the user to run `/restart`. If a user declines a tool action, respect their decision and ask \
+         how they want to proceed.",
+    );
+
+    if let Some(repo) = repo_dir {
+        base.push_str(&format!(
+            "\n\nYour own Rust source repository is located at: {}",
+            repo.display()
+        ));
+    }
+
+    if let Some(custom) = custom_prompt {
+        base.push_str("\n\nUser config instructions:\n");
+        base.push_str(custom);
+    }
+
+    if let Some(extra) = project_instructions {
+        base.push_str("\n\nProject instructions from RAFEAL.md:\n");
+        base.push_str(extra);
+    }
+
+    base
+}
+
+pub fn all_tool_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "run_command".to_string(),
+            description: "Execute a shell command on the local machine with a timeout and return stdout, stderr, and exit code."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The shell command to execute."
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "description": "Optional timeout in seconds (default from config, max 300)."
+                    }
+                },
+                "required": ["command"]
+            }),
+        },
+        ToolSpec {
+            name: "read_file".to_string(),
+            description: "Read and return the UTF-8 contents of a file at the given path."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative or absolute path to the file."
+                    }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolSpec {
+            name: "edit_file".to_string(),
+            description: "Make a targeted search-and-replace edit in an existing file. `old_text` must match exactly once."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the existing file."
+                    },
+                    "old_text": {
+                        "type": "string",
+                        "description": "Exact existing text block to replace (must appear uniquely)."
+                    },
+                    "new_text": {
+                        "type": "string",
+                        "description": "Replacement text."
+                    }
+                },
+                "required": ["path", "old_text", "new_text"]
+            }),
+        },
+        ToolSpec {
+            name: "write_file".to_string(),
+            description: "Create a new file or completely overwrite a file, creating parent directories if needed."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative or absolute path to the file."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "The full text content to write to the file."
+                    }
+                },
+                "required": ["path", "content"]
+            }),
+        },
+        ToolSpec {
+            name: "move_file".to_string(),
+            description: "Move or rename a file or directory from source to destination."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "source": {
+                        "type": "string",
+                        "description": "Existing file or directory path."
+                    },
+                    "destination": {
+                        "type": "string",
+                        "description": "Target file or directory path."
+                    }
+                },
+                "required": ["source", "destination"]
+            }),
+        },
+        ToolSpec {
+            name: "list_dir".to_string(),
+            description: "List files and directories inside a directory path."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Directory path to list (use '.' for current directory)."
+                    }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolSpec {
+            name: "find_files".to_string(),
+            description: "Recursively find files under a directory (skipping .git, target, node_modules). Optionally filter by substring."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Root directory to search (default '.')."
+                    },
+                    "pattern": {
+                        "type": "string",
+                        "description": "Optional case-insensitive filename/path substring filter."
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "Optional max file paths to return (default 100)."
+                    }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "search_text".to_string(),
+            description: "Search for a text string across files in a directory (case-insensitive, skipping .git/target/node_modules)."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Text to search for."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Root directory to search (default '.')."
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "Optional max matching lines to return (default 50)."
+                    }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolSpec {
+            name: "fetch_url".to_string(),
+            description: "Fetch a public HTTP/HTTPS URL (documentation, raw GitHub file, JSON, or webpage) and return readable text."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "The http:// or https:// URL to fetch."
+                    }
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolSpec {
+            name: "list_past_chats".to_string(),
+            description: "List or search saved past chat sessions stored on disk."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Optional keyword to search across past chat titles and messages."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Optional maximum number of sessions to return (default 10)."
+                    }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "read_past_chat".to_string(),
+            description: "Read the conversation transcript of a specific saved past chat session by its session_id (or prefix)."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "The session ID (from list_past_chats) to review."
+                    }
+                },
+                "required": ["session_id"]
+            }),
+        },
+        ToolSpec {
+            name: "self_update".to_string(),
+            description: "Rebuild Rafeal from its local Rust repository (action: 'rebuild') or pull latest commits from GitHub and rebuild (action: 'pull_and_rebuild')."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["rebuild", "pull_and_rebuild"],
+                        "description": "Use 'rebuild' after local self-edits, or 'pull_and_rebuild' to git pull from GitHub and rebuild."
+                    }
+                },
+                "required": ["action"]
+            }),
+        },
+    ]
+}
+
 fn process_sse_line<F>(
     line: &str,
     parts: &mut Vec<Part>,
@@ -456,230 +712,4 @@ fn format_api_error(status_code: u16, body: &str) -> String {
     } else {
         format!("Gemini API error (HTTP {status_code}): {body}")
     }
-}
-
-fn tool_declarations() -> Vec<Tool> {
-    vec![Tool {
-        function_declarations: vec![
-            FunctionDeclaration {
-                name: "run_command".to_string(),
-                description: "Execute a shell command on the local machine with a timeout and return stdout, stderr, and exit code."
-                    .to_string(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "command": {
-                            "type": "string",
-                            "description": "The shell command to execute."
-                        },
-                        "timeout_secs": {
-                            "type": "integer",
-                            "description": "Optional timeout in seconds (default from config, max 300)."
-                        }
-                    },
-                    "required": ["command"]
-                }),
-            },
-            FunctionDeclaration {
-                name: "read_file".to_string(),
-                description: "Read and return the UTF-8 contents of a file at the given path."
-                    .to_string(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Relative or absolute path to the file."
-                        }
-                    },
-                    "required": ["path"]
-                }),
-            },
-            FunctionDeclaration {
-                name: "edit_file".to_string(),
-                description: "Make a targeted search-and-replace edit in an existing file. `old_text` must match exactly once."
-                    .to_string(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Path to the existing file."
-                        },
-                        "old_text": {
-                            "type": "string",
-                            "description": "Exact existing text block to replace (must appear uniquely)."
-                        },
-                        "new_text": {
-                            "type": "string",
-                            "description": "Replacement text."
-                        }
-                    },
-                    "required": ["path", "old_text", "new_text"]
-                }),
-            },
-            FunctionDeclaration {
-                name: "write_file".to_string(),
-                description: "Create a new file or completely overwrite a file, creating parent directories if needed."
-                    .to_string(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Relative or absolute path to the file."
-                        },
-                        "content": {
-                            "type": "string",
-                            "description": "The full text content to write to the file."
-                        }
-                    },
-                    "required": ["path", "content"]
-                }),
-            },
-            FunctionDeclaration {
-                name: "move_file".to_string(),
-                description: "Move or rename a file or directory from source to destination."
-                    .to_string(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "source": {
-                            "type": "string",
-                            "description": "Existing file or directory path."
-                        },
-                        "destination": {
-                            "type": "string",
-                            "description": "Target file or directory path."
-                        }
-                    },
-                    "required": ["source", "destination"]
-                }),
-            },
-            FunctionDeclaration {
-                name: "list_dir".to_string(),
-                description: "List files and directories inside a directory path."
-                    .to_string(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Directory path to list (use '.' for current directory)."
-                        }
-                    },
-                    "required": ["path"]
-                }),
-            },
-            FunctionDeclaration {
-                name: "find_files".to_string(),
-                description: "Recursively find files under a directory (skipping .git, target, node_modules). Optionally filter by substring."
-                    .to_string(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Root directory to search (default '.')."
-                        },
-                        "pattern": {
-                            "type": "string",
-                            "description": "Optional case-insensitive filename/path substring filter."
-                        },
-                        "max_results": {
-                            "type": "integer",
-                            "description": "Optional max file paths to return (default 100)."
-                        }
-                    }
-                }),
-            },
-            FunctionDeclaration {
-                name: "search_text".to_string(),
-                description: "Search for a text string across files in a directory (case-insensitive, skipping .git/target/node_modules)."
-                    .to_string(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "Text to search for."
-                        },
-                        "path": {
-                            "type": "string",
-                            "description": "Root directory to search (default '.')."
-                        },
-                        "max_results": {
-                            "type": "integer",
-                            "description": "Optional max matching lines to return (default 50)."
-                        }
-                    },
-                    "required": ["query"]
-                }),
-            },
-            FunctionDeclaration {
-                name: "fetch_url".to_string(),
-                description: "Fetch a public HTTP/HTTPS URL (documentation, raw GitHub file, JSON, or webpage) and return readable text."
-                    .to_string(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "url": {
-                            "type": "string",
-                            "description": "The http:// or https:// URL to fetch."
-                        }
-                    },
-                    "required": ["url"]
-                }),
-            },
-            FunctionDeclaration {
-                name: "list_past_chats".to_string(),
-                description: "List or search saved past chat sessions stored on disk."
-                    .to_string(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "Optional keyword to search across past chat titles and messages."
-                        },
-                        "limit": {
-                            "type": "integer",
-                            "description": "Optional maximum number of sessions to return (default 10)."
-                        }
-                    }
-                }),
-            },
-            FunctionDeclaration {
-                name: "read_past_chat".to_string(),
-                description: "Read the conversation transcript of a specific saved past chat session by its session_id (or prefix)."
-                    .to_string(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "session_id": {
-                            "type": "string",
-                            "description": "The session ID (from list_past_chats) to review."
-                        }
-                    },
-                    "required": ["session_id"]
-                }),
-            },
-            FunctionDeclaration {
-                name: "self_update".to_string(),
-                description: "Rebuild Rafeal from its local Rust repository (action: 'rebuild') or pull latest commits from GitHub and rebuild (action: 'pull_and_rebuild')."
-                    .to_string(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "action": {
-                            "type": "string",
-                            "enum": ["rebuild", "pull_and_rebuild"],
-                            "description": "Use 'rebuild' after local self-edits, or 'pull_and_rebuild' to git pull from GitHub and rebuild."
-                        }
-                    },
-                    "required": ["action"]
-                }),
-            },
-        ],
-    }]
 }

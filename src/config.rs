@@ -6,7 +6,11 @@ const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
-    pub model: Option<String>,
+    pub backend: Option<String>,
+    pub local_base_url: Option<String>,
+    pub local_model: Option<String>,
+    pub local_api_key: Option<String>,
+    pub gemini_model: Option<String>,
     pub timeout_secs: u64,
     pub repo_dir: Option<PathBuf>,
     pub system_prompt: Option<String>,
@@ -17,7 +21,11 @@ impl AppConfig {
     pub fn load(base_dir: &Path) -> Self {
         let config_path = base_dir.join("config.toml");
         let mut cfg = Self {
-            model: None,
+            backend: None,
+            local_base_url: None,
+            local_model: None,
+            local_api_key: None,
+            gemini_model: None,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             repo_dir: detect_repo_dir(),
             system_prompt: None,
@@ -39,7 +47,13 @@ impl AppConfig {
             let key = k.trim();
             let val = unquote(v.trim());
             match key {
-                "model" if !val.is_empty() => cfg.model = Some(val),
+                "backend" if !val.is_empty() => cfg.backend = Some(val.to_ascii_lowercase()),
+                "local_base_url" | "base_url" if !val.is_empty() => {
+                    cfg.local_base_url = Some(val);
+                }
+                "local_model" if !val.is_empty() => cfg.local_model = Some(val),
+                "local_api_key" if !val.is_empty() => cfg.local_api_key = Some(val),
+                "gemini_model" | "model" if !val.is_empty() => cfg.gemini_model = Some(val),
                 "timeout_secs" => {
                     if let Ok(secs) = val.parse::<u64>() {
                         cfg.timeout_secs = secs.clamp(1, 300);
@@ -83,7 +97,6 @@ fn detect_repo_dir() -> Option<PathBuf> {
         }
     }
 
-    // Try walking up from the resolved binary path (e.g. .../rafeal/target/release/rafeal -> .../rafeal)
     if let Ok(exe) = env::current_exe().and_then(fs::canonicalize) {
         let mut cur = exe.parent();
         while let Some(dir) = cur {

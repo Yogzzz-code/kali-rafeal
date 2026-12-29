@@ -1,5 +1,7 @@
 mod config;
 mod gemini;
+mod llm;
+mod local;
 mod memory;
 mod state;
 mod tools;
@@ -15,27 +17,45 @@ use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 
 use crate::config::AppConfig;
-use crate::gemini::{GeminiClient, Part};
+use crate::gemini::{build_system_prompt, GeminiClient, Part};
+use crate::llm::{BackendKind, LlmRouter};
+use crate::local::LocalClient;
 use crate::memory::{extract_transcript, load_project_instructions, ChatSession, SessionStore};
 use crate::state::SessionState;
 use crate::tools::ToolContext;
 
-const DEFAULT_MODEL: &str = "gemini-3.5-flash-lite";
+const DEFAULT_LOCAL_BASE_URL: &str = "http://127.0.0.1:11434/v1";
+const DEFAULT_LOCAL_MODEL: &str = "Tenet-Qwen4-16B-A3B-Compact-Terse-Unslop-v4";
+const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_PIPED_STDIN_BYTES: usize = 64 * 1024;
 const MAX_MENTION_FILE_BYTES: usize = 48 * 1024;
 
 struct CliOptions {
     one_shot_prompt: Option<String>,
+    backend_override: Option<BackendKind>,
+    base_url_override: Option<String>,
     model_override: Option<String>,
     auto_approve: bool,
     show_help: bool,
     show_version: bool,
 }
 
+fn parse_backend_name(name: &str) -> Result<BackendKind, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "local" | "offline" | "ollama" | "llama" => Ok(BackendKind::Local),
+        "gemini" | "cloud" => Ok(BackendKind::Gemini),
+        other => Err(format!(
+            "Unknown backend '{other}'. Use 'local' or 'gemini'."
+        )),
+    }
+}
+
 fn parse_cli_args() -> Result<CliOptions, String> {
     let mut opts = CliOptions {
         one_shot_prompt: None,
+        backend_override: None,
+        base_url_override: None,
         model_override: None,
         auto_approve: false,
         show_help: false,
@@ -48,6 +68,20 @@ fn parse_cli_args() -> Result<CliOptions, String> {
             "-h" | "--help" => opts.show_help = true,
             "-V" | "--version" => opts.show_version = true,
             "--auto" | "-y" => opts.auto_approve = true,
+            "--local" | "--offline" => opts.backend_override = Some(BackendKind::Local),
+            "--gemini" | "--cloud" => opts.backend_override = Some(BackendKind::Gemini),
+            "-b" | "--backend" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "Missing backend name after --backend (use 'local' or 'gemini').".to_string())?;
+                opts.backend_override = Some(parse_backend_name(&raw)?);
+            }
+            "--base-url" => {
+                let url = args
+                    .next()
+                    .ok_or_else(|| "Missing URL after --base-url.".to_string())?;
+                opts.base_url_override = Some(url);
+            }
             "-p" | "--prompt" => {
                 let prompt = args
                     .next()
@@ -61,7 +95,9 @@ fn parse_cli_args() -> Result<CliOptions, String> {
                 opts.model_override = Some(model);
             }
             other if other.starts_with('-') => {
-                return Err(format!("Unknown flag '{other}'. Run `rafeal --help` for usage."));
+                return Err(format!(
+                    "Unknown flag '{other}'. Run `rafeal --help` for usage."
+                ));
             }
             positional => {
                 opts.one_shot_prompt = Some(match opts.one_shot_prompt {
@@ -86,7 +122,7 @@ async fn main() -> ExitCode {
     };
 
     if cli.show_version {
-        println!("rafeal proto v4 ({VERSION})");
+        println!("rafeal proto v5 ({VERSION})");
         return ExitCode::SUCCESS;
     }
 
@@ -94,17 +130,6 @@ async fn main() -> ExitCode {
         print_cli_help();
         return ExitCode::SUCCESS;
     }
-
-    let api_key = match env::var("GEMINI_API_KEY") {
-        Ok(key) if !key.trim().is_empty() => key.trim().to_string(),
-        _ => {
-            eprintln!(
-                "{} GEMINI_API_KEY is not set. Export it first:\n  export GEMINI_API_KEY=\"your-api-key\"",
-                "error:".bold().bright_white()
-            );
-            return ExitCode::FAILURE;
-        }
-    };
 
     let store = match SessionStore::new() {
         Ok(s) => s,
@@ -116,26 +141,70 @@ async fn main() -> ExitCode {
 
     let app_config = AppConfig::load(store.base_dir());
 
-    let model = cli
-        .model_override
+    let backend = if let Some(b) = cli.backend_override {
+        b
+    } else if let Ok(env_b) = env::var("RAFEAL_BACKEND") {
+        match parse_backend_name(&env_b) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("{} {e}", "error:".bold().bright_white());
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if let Some(cfg_b) = app_config.backend.as_deref() {
+        parse_backend_name(cfg_b).unwrap_or(BackendKind::Local)
+    } else {
+        BackendKind::Local
+    };
+
+    let local_base_url = cli
+        .base_url_override
         .or_else(|| {
-            env::var("GEMINI_MODEL")
+            env::var("RAFEAL_BASE_URL")
                 .ok()
-                .map(|m| m.trim().to_string())
-                .filter(|m| !m.is_empty())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
         })
-        .or_else(|| app_config.model.clone())
-        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        .or_else(|| app_config.local_base_url.clone())
+        .unwrap_or_else(|| DEFAULT_LOCAL_BASE_URL.to_string());
+
+    let mut local_model = env::var("RAFEAL_LOCAL_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| app_config.local_model.clone())
+        .unwrap_or_else(|| DEFAULT_LOCAL_MODEL.to_string());
+
+    let mut gemini_model = env::var("GEMINI_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| app_config.gemini_model.clone())
+        .unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_string());
+
+    if let Some(m) = cli.model_override {
+        match backend {
+            BackendKind::Local => local_model = m,
+            BackendKind::Gemini => gemini_model = m,
+        }
+    }
 
     let project_instructions = load_project_instructions();
     let has_project_instructions = project_instructions.is_some();
-
-    let client = match GeminiClient::new(
-        api_key,
+    let system_prompt = build_system_prompt(
         project_instructions.as_ref().map(|(_, text)| text.as_str()),
         app_config.system_prompt.as_deref(),
         app_config.repo_dir.as_deref(),
-    ) {
+    );
+
+    let local_api_key = env::var("RAFEAL_LOCAL_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| app_config.local_api_key.clone());
+
+    let local_client = match LocalClient::new(local_base_url, local_api_key, system_prompt.clone())
+    {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{} {e}", "error:".bold().bright_white());
@@ -143,10 +212,44 @@ async fn main() -> ExitCode {
         }
     };
 
-    let mut state = SessionState::new(model, store, app_config, has_project_instructions);
+    let gemini_client = match env::var("GEMINI_API_KEY")
+        .ok()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+    {
+        Some(key) => match GeminiClient::new(key, &system_prompt) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("{} {e}", "error:".bold().bright_white());
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    if backend == BackendKind::Gemini && gemini_client.is_none() {
+        eprintln!(
+            "{} GEMINI_API_KEY is not set. Export it or run offline with `rafeal --local`.",
+            "error:".bold().bright_white()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let mut router = LlmRouter {
+        local: local_client,
+        gemini: gemini_client,
+    };
+
+    let mut state = SessionState::new(
+        backend,
+        local_model,
+        gemini_model,
+        store,
+        app_config,
+        has_project_instructions,
+    );
     state.auto_approve = cli.auto_approve;
 
-    // One-shot / piped stdin mode (e.g., `cargo test 2>&1 | rafeal -p "fix this"`)
     let piped_stdin = if !io::stdin().is_terminal() {
         let mut buf = String::new();
         let _ = io::stdin().read_to_string(&mut buf);
@@ -176,7 +279,7 @@ async fn main() -> ExitCode {
             (None, None) => unreachable!(),
         };
         let expanded = expand_file_mentions(&prompt);
-        run_agent_turn(&client, &mut state, &expanded).await;
+        run_agent_turn(&router, &mut state, &expanded).await;
         let _ = state.save_current();
         return ExitCode::SUCCESS;
     }
@@ -195,13 +298,26 @@ async fn main() -> ExitCode {
     let repl_history_path = state.store.repl_history_path();
     let _ = editor.load_history(&repl_history_path);
 
-    print_banner(&state);
+    print_banner(&state, &router);
 
     loop {
+        let mode_tag = match state.backend {
+            BackendKind::Local => "local",
+            BackendKind::Gemini => "gemini",
+        };
         let prompt = if state.auto_approve {
-            format!("{} {} ", "❯".bold().bright_white(), "[auto]".dimmed())
+            format!(
+                "{} {} {} ",
+                "❯".bold().bright_white(),
+                format!("[{mode_tag}]").dimmed(),
+                "[auto]".dimmed()
+            )
         } else {
-            format!("{} ", "❯".bold().bright_white())
+            format!(
+                "{} {} ",
+                "❯".bold().bright_white(),
+                format!("[{mode_tag}]").dimmed()
+            )
         };
 
         match editor.readline(&prompt) {
@@ -213,14 +329,22 @@ async fn main() -> ExitCode {
                 let _ = editor.add_history_entry(input);
 
                 if input.starts_with('/') {
-                    if handle_slash_command(input, &client, &mut state, &mut editor, &repl_history_path).await {
+                    if handle_slash_command(
+                        input,
+                        &mut router,
+                        &mut state,
+                        &mut editor,
+                        &repl_history_path,
+                    )
+                    .await
+                    {
                         break;
                     }
                     continue;
                 }
 
                 let expanded = expand_file_mentions(input);
-                run_agent_turn(&client, &mut state, &expanded).await;
+                run_agent_turn(&router, &mut state, &expanded).await;
             }
             Err(ReadlineError::Interrupted) => {
                 println!("{}", "^C".dimmed());
@@ -244,22 +368,27 @@ async fn main() -> ExitCode {
 }
 
 fn print_cli_help() {
-    println!("rafeal proto v4 ({VERSION}) — minimalist terminal AI coding & system assistant");
+    println!("rafeal proto v5 ({VERSION}) — offline-first terminal AI coding & system assistant");
     println!();
     println!("USAGE:");
-    println!("  rafeal                         Start interactive REPL");
+    println!("  rafeal                         Start interactive REPL (defaults to offline local model)");
+    println!("  rafeal --gemini                Start using Google Gemini cloud backend");
     println!("  rafeal -p \"<prompt>\"           Run a single prompt and exit");
     println!("  <cmd> | rafeal -p \"<prompt>\"   Pipe command output into Rafeal");
     println!();
     println!("OPTIONS:");
+    println!("  --local, --offline    Use local OpenAI-compatible server (Ollama / llama-server)");
+    println!("  --gemini, --cloud     Use Google Gemini API (requires GEMINI_API_KEY)");
+    println!("  -b, --backend <NAME>  Select backend: 'local' or 'gemini'");
+    println!("  --base-url <URL>      Local server URL (default: {DEFAULT_LOCAL_BASE_URL})");
+    println!("  -m, --model <NAME>    Override model for the active backend");
     println!("  -p, --prompt <TEXT>   Run one-shot prompt");
-    println!("  -m, --model <NAME>    Override Gemini model (default: {DEFAULT_MODEL})");
     println!("  -y, --auto            Auto-approve non-high-risk tool actions");
     println!("  -V, --version         Print version");
     println!("  -h, --help            Print help");
 }
 
-fn print_banner(state: &SessionState) {
+fn print_banner(state: &SessionState, router: &LlmRouter) {
     let saved_count = state
         .store
         .list_summaries()
@@ -270,26 +399,30 @@ fn print_banner(state: &SessionState) {
     } else {
         ""
     };
+    let backend_detail = match state.backend {
+        BackendKind::Local => format!("local ({})", router.local.base_url()),
+        BackendKind::Gemini => "gemini (cloud)".to_string(),
+    };
 
     println!();
-    println!("{}", "rafeal proto v4".bold().bright_white());
+    println!("{}", "rafeal proto v5".bold().bright_white());
     println!(
         "{}",
         format!(
-            "model: {}  ·  session: {}  ·  saved: {}  ·  auto: {}{}",
-            state.model,
-            state.session.id,
-            saved_count,
-            if state.auto_approve { "on" } else { "off" },
-            project_tag
+            "backend: {}  ·  model: {}",
+            backend_detail,
+            state.active_model()
         )
         .dimmed()
     );
     println!(
         "{}",
         format!(
-            "memory: {}  ·  type /help for commands  ·  use @path to attach files",
-            state.store.sessions_dir().display()
+            "session: {}  ·  saved: {}  ·  auto: {}{}  ·  /help for commands",
+            state.session.id,
+            saved_count,
+            if state.auto_approve { "on" } else { "off" },
+            project_tag
         )
         .dimmed()
     );
@@ -345,7 +478,7 @@ fn expand_file_mentions(input: &str) -> String {
 
 async fn handle_slash_command(
     input: &str,
-    client: &GeminiClient,
+    router: &mut LlmRouter,
     state: &mut SessionState,
     editor: &mut DefaultEditor,
     repl_history_path: &Path,
@@ -357,30 +490,132 @@ async fn handle_slash_command(
     match cmd {
         "/help" => {
             println!();
-            println!("  {}                  show this help", "/help".bold().bright_white());
-            println!("  {}              list saved chats", "/sessions".bold().bright_white());
-            println!("  {} <#|id>          resume a saved chat", "/load".bold().bright_white());
-            println!("  {} [#|id]        print a chat transcript (default: current)", "/review".bold().bright_white());
-            println!("  {} <query>       search across all saved chats", "/search".bold().bright_white());
-            println!("  {} <name>         switch Gemini model mid-session", "/model".bold().bright_white());
-            println!("  {}               summarize current chat to save context", "/compact".bold().bright_white());
-            println!("  {}                show session token usage", "/tokens".bold().bright_white());
-            println!("  {}                  undo the last file edit/write", "/undo".bold().bright_white());
-            println!("  {} [pull]   rebuild Rafeal (add 'pull' to git pull first)", "/self-update".bold().bright_white());
-            println!("  {}               reload the newly built Rafeal binary", "/restart".bold().bright_white());
-            println!("  {}                show active config & repo path", "/config".bold().bright_white());
-            println!("  {}                   save current & start a new chat", "/new".bold().bright_white());
-            println!("  {}                 reset current chat history", "/clear".bold().bright_white());
-            println!("  {} <#|id>        delete a saved chat", "/delete".bold().bright_white());
-            println!("  {}                  toggle auto-approve (high-risk cmds still prompt)", "/auto".bold().bright_white());
-            println!("  {}                  save & quit Rafeal", "/exit".bold().bright_white());
+            println!("  {}                    show this help", "/help".bold().bright_white());
+            println!("  {} [local|gemini]   switch offline local LLM or Gemini cloud", "/backend".bold().bright_white());
+            println!("  {} [url]           view/set local server URL (Ollama or llama-server)", "/endpoint".bold().bright_white());
+            println!("  {}                  list models loaded on your local server", "/models".bold().bright_white());
+            println!("  {} <name>           switch active model mid-session", "/model".bold().bright_white());
+            println!("  {}                list saved chats", "/sessions".bold().bright_white());
+            println!("  {} <#|id>            resume a saved chat", "/load".bold().bright_white());
+            println!("  {} [#|id]          print a chat transcript (default: current)", "/review".bold().bright_white());
+            println!("  {} <query>         search across all saved chats", "/search".bold().bright_white());
+            println!("  {}                 summarize current chat to save context", "/compact".bold().bright_white());
+            println!("  {}                  show session token usage", "/tokens".bold().bright_white());
+            println!("  {}                    undo the last file edit/write", "/undo".bold().bright_white());
+            println!("  {} [pull]     rebuild Rafeal (add 'pull' to git pull first)", "/self-update".bold().bright_white());
+            println!("  {}                 reload the newly built Rafeal binary", "/restart".bold().bright_white());
+            println!("  {}                  show active config, backend & repo path", "/config".bold().bright_white());
+            println!("  {}                     save current & start a new chat", "/new".bold().bright_white());
+            println!("  {}                   reset current chat history", "/clear".bold().bright_white());
+            println!("  {} <#|id>          delete a saved chat", "/delete".bold().bright_white());
+            println!("  {}                    toggle auto-approve (high-risk cmds still prompt)", "/auto".bold().bright_white());
+            println!("  {}                    save & quit Rafeal", "/exit".bold().bright_white());
             println!();
-            println!(
-                "  {}",
-                "tools: run_command · read_file · edit_file · write_file · move_file · list_dir · find_files · search_text · fetch_url · list_past_chats · read_past_chat · self_update"
+            false
+        }
+        "/backend" => {
+            if arg.is_empty() {
+                println!(
+                    "  {}",
+                    format!(
+                        "current backend: {} (model: {})",
+                        state.backend.as_str(),
+                        state.active_model()
+                    )
                     .dimmed()
-            );
-            println!();
+                );
+            } else {
+                match parse_backend_name(arg) {
+                    Ok(BackendKind::Gemini) if router.gemini.is_none() => {
+                        eprintln!(
+                            "  {} GEMINI_API_KEY is not set in this shell.",
+                            "error:".bold().bright_white()
+                        );
+                    }
+                    Ok(kind) => {
+                        state.set_backend(kind);
+                        println!(
+                            "  {}",
+                            format!(
+                                "switched backend to {} (model: {})",
+                                state.backend.as_str(),
+                                state.active_model()
+                            )
+                            .dimmed()
+                        );
+                    }
+                    Err(e) => eprintln!("  {} {e}", "error:".bold().bright_white()),
+                }
+            }
+            false
+        }
+        "/endpoint" => {
+            if arg.is_empty() {
+                println!(
+                    "  {}",
+                    format!("local endpoint: {}", router.local.base_url()).dimmed()
+                );
+            } else {
+                router.local.set_base_url(arg.to_string());
+                println!(
+                    "  {}",
+                    format!("local endpoint set to: {}", router.local.base_url()).dimmed()
+                );
+            }
+            false
+        }
+        "/models" => {
+            match router.local.list_models().await {
+                Ok(models) if models.is_empty() => {
+                    println!(
+                        "  {}",
+                        format!("no models reported by {}.", router.local.base_url()).dimmed()
+                    );
+                }
+                Ok(models) => {
+                    println!();
+                    for m in models {
+                        let active = if state.backend == BackendKind::Local && m == state.local_model {
+                            " *"
+                        } else {
+                            ""
+                        };
+                        println!("  {} {}{}", "·".dimmed(), m.white(), active.dimmed());
+                    }
+                    println!();
+                    println!(
+                        "  {}",
+                        "use /model <name> to select a model.".dimmed()
+                    );
+                    println!();
+                }
+                Err(e) => eprintln!("  {} {e}", "error:".bold().bright_white()),
+            }
+            false
+        }
+        "/model" => {
+            if arg.is_empty() {
+                println!(
+                    "  {}",
+                    format!(
+                        "active model ({}): {}",
+                        state.backend.as_str(),
+                        state.active_model()
+                    )
+                    .dimmed()
+                );
+            } else {
+                state.set_active_model(arg.to_string());
+                println!(
+                    "  {}",
+                    format!(
+                        "switched {} model to: {}",
+                        state.backend.as_str(),
+                        state.active_model()
+                    )
+                    .dimmed()
+                );
+            }
             false
         }
         "/sessions" | "/history" => {
@@ -474,15 +709,6 @@ async fn handle_slash_command(
             }
             false
         }
-        "/model" => {
-            if arg.is_empty() {
-                println!("  {}", format!("current model: {}", state.model).dimmed());
-            } else {
-                state.set_model(arg.to_string());
-                println!("  {}", format!("switched model to: {}", state.model).dimmed());
-            }
-            false
-        }
         "/tokens" => {
             println!(
                 "  {}",
@@ -513,7 +739,11 @@ async fn handle_slash_command(
                 state.config.repo_dir.as_deref(),
             );
             if res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-                if let Some(err) = res.get("stderr").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                if let Some(err) = res
+                    .get("stderr")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
                     eprintln!("  {} {err}", "error:".bold().bright_white());
                 } else if let Some(err) = res.get("error").and_then(|v| v.as_str()) {
                     eprintln!("  {} {err}", "error:".bold().bright_white());
@@ -534,12 +764,41 @@ async fn handle_slash_command(
             println!();
             println!(
                 "  {} {}",
-                "config file:".bold().bright_white(),
+                "config file:   ".bold().bright_white(),
                 state.config.config_path.display().to_string().dimmed()
             );
             println!(
                 "  {} {}",
-                "repo dir:   ".bold().bright_white(),
+                "backend:       ".bold().bright_white(),
+                state.backend.as_str().dimmed()
+            );
+            println!(
+                "  {} {}",
+                "local endpoint:".bold().bright_white(),
+                router.local.base_url().dimmed()
+            );
+            println!(
+                "  {} {}",
+                "local model:   ".bold().bright_white(),
+                state.local_model.dimmed()
+            );
+            println!(
+                "  {} {}",
+                "gemini model:  ".bold().bright_white(),
+                format!(
+                    "{} ({})",
+                    state.gemini_model,
+                    if router.gemini.is_some() {
+                        "key set"
+                    } else {
+                        "no key"
+                    }
+                )
+                .dimmed()
+            );
+            println!(
+                "  {} {}",
+                "repo dir:      ".bold().bright_white(),
                 state
                     .config
                     .repo_dir
@@ -550,12 +809,7 @@ async fn handle_slash_command(
             );
             println!(
                 "  {} {}",
-                "model:      ".bold().bright_white(),
-                state.model.dimmed()
-            );
-            println!(
-                "  {} {}",
-                "timeout:    ".bold().bright_white(),
+                "timeout:       ".bold().bright_white(),
                 format!("{}s", state.config.timeout_secs).dimmed()
             );
             println!();
@@ -573,7 +827,10 @@ async fn handle_slash_command(
                 .map(|e| format!("[{}] {}", e.role, e.text))
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            match client.summarize_for_compact(&state.model, &transcript).await {
+            match router
+                .summarize_for_compact(state.backend, state.active_model(), &transcript)
+                .await
+            {
                 Ok(summary) => match state.replace_with_compacted(summary.clone()) {
                     Ok(()) => {
                         println!("  {}", "history compacted and saved:".dimmed());
@@ -667,7 +924,8 @@ fn restart_self() -> Result<(), String> {
 
 #[cfg(not(unix))]
 fn restart_self() -> Result<(), String> {
-    Err("In-place /restart is supported on Unix/Linux/macOS. Use /exit and reopen rafeal.".to_string())
+    Err("In-place /restart is supported on Unix/Linux/macOS. Use /exit and reopen rafeal."
+        .to_string())
 }
 
 fn print_transcript(chat: &ChatSession, tail_limit: Option<usize>) {
@@ -715,15 +973,15 @@ fn print_transcript(chat: &ChatSession, tail_limit: Option<usize>) {
     println!();
 }
 
-async fn run_agent_turn(client: &GeminiClient, state: &mut SessionState, user_input: &str) {
+async fn run_agent_turn(router: &LlmRouter, state: &mut SessionState, user_input: &str) {
     state.push_user_text(user_input);
     let mut received_any_model_turn = false;
     let mut last_usage = None;
 
     for step in 0..state.max_tool_steps {
         let mut started_stream_line = false;
-        let stream_res = client
-            .generate_stream(&state.model, state.history(), |chunk| {
+        let stream_res = router
+            .generate_stream(state.backend, state.active_model(), state.history(), |chunk| {
                 if !started_stream_line {
                     println!();
                     started_stream_line = true;

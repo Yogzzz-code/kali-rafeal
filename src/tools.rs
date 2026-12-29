@@ -816,7 +816,7 @@ async fn handle_fetch_url(args: &Value) -> Value {
 
     let client = match Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent("rafeal/0.4.0")
+        .user_agent("rafeal/0.5.0")
         .build()
     {
         Ok(c) => c,
